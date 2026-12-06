@@ -1,0 +1,7 @@
+/.vscode
+bf_main
+myisam
+myheap
+*.o
+*.db
+
