@@ -34,9 +34,9 @@ BF_OBJS     := $(COMMON_OBJS) $(OBJ_DIR)/bf_main.o
 # Κάθε object ξαναμεταγλωττίζεται όταν αλλάξει οποιοδήποτε header
 HEADERS := $(wildcard $(INC_DIR)/*.h)
 
-.PHONY: all myheap bf clean
+.PHONY: all myheap bf myisam clean
 
-all: myheap bf
+all: myheap bf myisam
 
 myheap: $(MYHEAP_TARGET)
 
@@ -77,3 +77,15 @@ clean:
 	rm -f $(TARGETS)
 	rm -f $(OBJ_DIR)/*.o
 	rm -f $(DB_DIR)/*.db
+	rm -f $(DB_DIR)/*.isam
+
+# ISAM (Άσκηση 2)
+MYISAM_TARGET := $(BIN_DIR)/myisam
+MYISAM_OBJS   := $(COMMON_OBJS) $(OBJ_DIR)/hp_file.o $(OBJ_DIR)/isam.o $(OBJ_DIR)/myisam.o
+TARGETS       += $(MYISAM_TARGET)
+
+myisam: $(MYISAM_TARGET)
+
+$(MYISAM_TARGET): $(MYISAM_OBJS) | $(BIN_DIR) $(DB_DIR)
+	@echo "Linking myisam ..."
+	$(CC) $^ $(LDFLAGS) $(LDLIBS) -o $@
