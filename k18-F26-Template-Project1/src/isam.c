@@ -55,6 +55,65 @@ static int findStartL1Block(int fd, ISAM_info *info, const void *target, int op)
   return startL1;
 }
 
+static char *sortEntryPtr(BF_Block **blocks, const ISAM_info *info, int idx) {
+  int b = idx / info->entriesPerBlock;
+  int s = idx % info->entriesPerBlock;
+  return BF_Block_GetData(blocks[b]) + ISAM_BLOCK_HEADER + s * info->entrySize;
+}
+
+static void sortSwapEntries(char *a, char *b, int entrySize) {
+  char tmp[ISAM_MAX_KEY + sizeof(int)];
+  memcpy(tmp, a, entrySize);
+  memcpy(a, b, entrySize);
+  memcpy(b, tmp, entrySize);
+}
+
+static void sortSiftDown(BF_Block **blocks, const ISAM_info *info, int start, int end) {
+  int root = start;
+  while (2 * root + 1 <= end) {
+    int child = 2 * root + 1;
+    int swapIdx = root;
+
+    char *pSwap = sortEntryPtr(blocks, info, swapIdx);
+    char *pChild = sortEntryPtr(blocks, info, child);
+    if (ISAM_KeyCompare(info, pSwap, pChild) < 0) {
+      swapIdx = child;
+      pSwap = pChild;
+    }
+    if (child + 1 <= end) {
+      char *pRight = sortEntryPtr(blocks, info, child + 1);
+      if (ISAM_KeyCompare(info, pSwap, pRight) < 0) {
+        swapIdx = child + 1;
+        pSwap = pRight;
+      }
+    }
+    if (swapIdx == root) return;
+    sortSwapEntries(sortEntryPtr(blocks, info, root), pSwap, info->entrySize);
+    root = swapIdx;
+  }
+}
+
+static void sortHeapSortBlocks(BF_Block **blocks, const ISAM_info *info, int totalEntries) {
+  if (totalEntries <= 1) return;
+  for (int start = (totalEntries - 2) / 2; start >= 0; start--)
+    sortSiftDown(blocks, info, start, totalEntries - 1);
+
+  for (int end = totalEntries - 1; end > 0; end--) {
+    sortSwapEntries(sortEntryPtr(blocks, info, 0),
+                    sortEntryPtr(blocks, info, end), info->entrySize);
+    sortSiftDown(blocks, info, 0, end - 1);
+  }
+}
+
+static void freeSortBuffers(BF_Block **buf, int *pinned, int K) {
+  for (int i = 0; i < K; i++) {
+    if (pinned[i]) {
+      BF_UnpinBlock(buf[i]);
+      pinned[i] = 0;
+    }
+    BF_Block_Destroy(&buf[i]);
+  }
+}
 
 /* Μετρητής I/O: κάθε GetBlock/AllocateBlock μετράει 1 */
 BF_ErrorCode ISAM_GetBlock(int fd, int blockNum, BF_Block *block) {
@@ -259,7 +318,7 @@ ISAM_ErrorCode ISAM_InsertEntry(int IndexFileDesc, void *entryValue, void *entry
   memcpy(data, &cnt, sizeof(int));
   info->numEntries++;
 
-   BF_Block_SetDirty(block);
+  BF_Block_SetDirty(block);
   BF_UnpinBlock(block);
   BF_Block_Destroy(&block);
   BF_Block_SetDirty(ISAM_openFiles[IndexFileDesc].metaBlock);
@@ -274,8 +333,7 @@ ISAM_ErrorCode ISAM_InsertEntry(int IndexFileDesc, void *entryValue, void *entry
  * ====================================================================== */
 
 ISAM_ErrorCode ISAM_SortAscending(int IndexFileDesc) {
-  (void)IndexFileDesc;
-  FAIL("SortAscending: not implemented yet");
+
 }
 
 ISAM_ErrorCode ISAM_GetNextEntry(int IndexFileDesc, void *value, int operation, int *retBlockID) {
