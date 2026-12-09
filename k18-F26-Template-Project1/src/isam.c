@@ -9,6 +9,53 @@ static const char *lastError = "no error";
 
 #define FAIL(msg) do { lastError = (msg); return ISAM_ERROR; } while (0)
 
+static int matchKey(const ISAM_info *info, const void *key, int op, const void *target) {
+  int cmp = ISAM_KeyCompare(info, key, target);
+  if (op == ISAM_OP_EQUAL)      return (cmp == 0);
+  if (op == ISAM_OP_LESS)       return (cmp < 0);
+  if (op == ISAM_OP_GREATER)    return (cmp > 0);
+  return 0;
+}
+
+static int findStartL1Block(int fd, ISAM_info *info, const void *target, int op) {
+  int startL1 = info->l1First;
+  BF_Block *block;
+  BF_Block_Init(&block);
+
+  for (int i = 0; i < info->l2Count; i++) {
+    int L2BlockNum = info->l2First + i;
+    if (ISAM_GetBlock(fd, L2BlockNum, block) != BF_OK) {
+      BF_Block_Destroy(&block);
+      return -1;
+    }
+
+    char *data = BF_Block_GetData(block);
+    int count;
+    memcpy(&count, data, sizeof(int));
+
+    int stop = 0;
+    for (int start = 0; start < count; start ++) {
+      char *entry = data + ISAM_BLOCK_HEADER + start * info->entrySize;
+      int l1Ptr;
+      memcpy(&l1Ptr, entry + info->attrLen, sizeof(int));
+
+      int cmp = ISAM_KeyCompare(info, entry, target);
+
+      if ((op == ISAM_OP_EQUAL && cmp < 0) || (op == ISAM_OP_GREATER && cmp <= 0)) {
+        startL1 = l1Ptr;
+      } else {
+        stop = 1;
+        break;
+      }
+    }
+    BF_UnpinBlock(block);
+    if (stop) break;
+  }
+  BF_Block_Destroy(&block);
+  return startL1;
+}
+
+
 /* Μετρητής I/O: κάθε GetBlock/AllocateBlock μετράει 1 */
 BF_ErrorCode ISAM_GetBlock(int fd, int blockNum, BF_Block *block) {
   BF_ErrorCode r = BF_GetBlock(fd, blockNum, block);
@@ -232,6 +279,86 @@ ISAM_ErrorCode ISAM_SortAscending(int IndexFileDesc) {
 }
 
 ISAM_ErrorCode ISAM_GetNextEntry(int IndexFileDesc, void *value, int operation, int *retBlockID) {
-  (void)IndexFileDesc; (void)value; (void)operation; (void)retBlockID;
-  FAIL("GetNextEntry: not implemented yet");
+  if (IndexFileDesc < 0 || IndexFileDesc >= BF_MAX_OPEN_FILES || !ISAM_openFiles[IndexFileDesc].used)
+    FAIL("GetNextEntry: file is not open");
+  if (value == NULL || retBlockID == NULL)
+    FAIL("GetNextEntry: NULL argument");
+  if (operation != ISAM_OP_EQUAL && operation != ISAM_OP_LESS && operation != ISAM_OP_GREATER)
+    FAIL("GetNextEntry: invalid operator");
+
+  ISAM_OpenFile *file = &ISAM_openFiles[IndexFileDesc];
+  ISAM_info *info = file->info;
+  ISAM_Iterator *it = &file->iter;
+
+  int sameQuery = it->active && (it->op == operation) && (ISAM_KeyCompare(info, it->value, value) == 0);
+  if (!sameQuery) {
+    memset(it, 0, sizeof(ISAM_Iterator));
+    it->active = 1;
+    it->op = operation;
+    if (info->attrType == ISAM_KEY_INT)
+      memcpy(it->value, value, sizeof(int));
+    else 
+      memcpy(it->value, value, strnlen((const char *)value, info->attrLen));
+
+    it->slot = 0;
+    if (info->l1Count == 0) {
+      it->active = 0;
+      return ISAM_EOVAL;
+    }
+
+    if (info->sorted && info->l2Count > 0 && operation != ISAM_OP_LESS) {
+      it->block = findStartL1Block(IndexFileDesc, info, it->value, operation);
+      if (it->block < 0) {
+        it->active = 0;
+        FAIL("GetNextEntry: error reading 2nd level");
+      }
+    } else {
+      it->block = info->l1First;
+    }
+  }
+
+  int l1End = info->l1First + info->l1Count;
+  BF_Block *block;
+  BF_Block_Init(&block);
+
+  while (it->block < l1End) {
+    if (ISAM_GetBlock(IndexFileDesc, it->block, block) != BF_OK) {
+      BF_Block_Destroy(&block);
+      it->active = 0;
+      FAIL("GetNextEntry: cannot read L1 block");
+    }
+
+    char *data = BF_Block_GetData(block);
+    int count;
+    memcpy(&count, data, sizeof(int));
+
+    while (it->slot < count) {
+      char *entry = data + ISAM_BLOCK_HEADER + it->slot * info->entrySize;
+      int cmp = ISAM_KeyCompare(info, entry, it->value);
+
+      if (info->sorted) {
+        if ((operation == ISAM_OP_EQUAL && cmp > 0) ||
+            (operation == ISAM_OP_LESS && cmp >= 0))  {
+          BF_UnpinBlock(block);
+          BF_Block_Destroy(&block);
+          it->active = 0;
+          return ISAM_EOVAL;
+        }
+      }
+      if (matchKey(info, entry, operation, it->value)) {
+        memcpy(retBlockID, entry + info->attrLen, sizeof(int));
+        it->slot++;
+        BF_UnpinBlock(block);
+        BF_Block_Destroy(&block);
+        return ISAM_OK;
+      }
+      it->slot++;
+    }
+    BF_UnpinBlock(block);
+    it->block++;
+    it->slot = 0;
+  }
+  BF_Block_Destroy(&block);
+  it->active = 0;
+  return ISAM_EOVAL;
 }
