@@ -333,7 +333,290 @@ ISAM_ErrorCode ISAM_InsertEntry(int IndexFileDesc, void *entryValue, void *entry
  * ====================================================================== */
 
 ISAM_ErrorCode ISAM_SortAscending(int IndexFileDesc) {
+  if (IndexFileDesc < 0 || IndexFileDesc >= BF_MAX_OPEN_FILES || !ISAM_openFiles[IndexFileDesc].used)
+    FAIL("SortAscending: file is not open");
 
+    ISAM_OpenFile *file = &ISAM_openFiles[IndexFileDesc];
+    ISAM_info *info = file->info;
+
+    if (info->sorted) return ISAM_OK;
+    if (info->l1Count == 0) {
+      info->sorted = 1;
+      BF_Block_SetDirty(file->metaBlock);
+      return ISAM_OK;
+    }
+
+    int K = ISAM_BUFFERS_FOR_SORTING;
+    if (K < 3) FAIL("SortAscending: ISAM_BUFFERS_FOR_SORTING must be >= 3");
+
+    BF_Block *buf[ISAM_BUFFERS_FOR_SORTING];
+    int pinned[ISAM_BUFFERS_FOR_SORTING];
+    for (int i = 0; i < K; i++) {
+      BF_Block_Init(&buf[i]);
+      pinned[i] = 0;
+    }
+
+    for (int bStart = 0; bStart < info->l1Count; bStart += K) {
+      int m = info->l1Count - bStart;
+      if (m > K) m = K;
+
+      int totalEntries = 0;
+      for (int i = 0; i < m; i++) {
+        if (ISAM_GetBlock(IndexFileDesc, info->l1First + bStart + i, buf[i]) != BF_OK) {
+          freeSortBuffers(buf, pinned, K);
+          FAIL("SortAscending: error reading L1 block");
+        }
+        pinned [i] = 1;
+        int count;
+        memcpy(&count, BF_Block_GetData(buf[i]), sizeof(int));
+        totalEntries += count;
+      }
+
+      sortHeapSortBlocks(buf, info, totalEntries);
+
+      for (int i = 0; i < m; i++) {
+        BF_Block_SetDirty(buf[i]);
+        BF_UnpinBlock(buf[i]);
+        pinned[i] = 0;
+      }
+    }
+  
+  int runLen = K;
+  if (runLen < info->l1Count) {
+    char tmpName[2][280];
+    int tmpFd[2] = {-1, -1};
+    snprintf(tmpName[0], sizeof(tmpName[0]), "%s.sort0.tmp", file->name);
+    snprintf(tmpName[1], sizeof(tmpName[1]), "%s.sort1.tmp", file->name);
+
+    int srcFd = IndexFileDesc;
+    int srcBase = info->l1First;
+    int srcTmpIdx = -1;
+    int dstImpldx = 0;
+
+    int W = K - 1;
+    int inBlockOff[ISAM_BUFFERS_FOR_SORTING];
+    int inRunBlocks[ISAM_BUFFERS_FOR_SORTING];
+    int inRunStart[ISAM_BUFFERS_FOR_SORTING];
+    int inSlot[ISAM_BUFFERS_FOR_SORTING];
+    int inCount[ISAM_BUFFERS_FOR_SORTING];
+
+    while (runLen < info->l1Count) {
+      remove(tmpName[dstImpldx]);
+      if (BF_CreateFile(tmpName[dstImpldx]) != BF_OK ||
+          BF_OpenFile(tmpName[dstImpldx], &tmpFd[dstImpldx]) != BF_OK) {
+        freeSortBuffers(buf, pinned, K);
+        remove(tmpName[dstImpldx]);
+        if (srcTmpIdx >= 0) {
+          BF_CloseFile(tmpFd[srcTmpIdx]);
+          remove(tmpName[srcTmpIdx]);
+        }
+        FAIL("SortAscending: cannot create merge temp file");
+      }
+      int numRuns = (info->l1Count + runLen -1) / runLen;
+      for (int rStart = 0; rStart < numRuns; rStart += W) {
+        int w = numRuns - rStart;
+        if (w > W) w = W;
+
+        for (int i = 0; i < w; i++) {
+          int rIdx = rStart + i;
+          inRunStart[i] = srcBase + rIdx * runLen;
+          int rem = info->l1Count - rIdx * runLen;
+          inRunBlocks[i] = (rem < runLen) ? rem : runLen;
+          inBlockOff[i] = 0;
+          inSlot[i] = 0;
+          
+          if (ISAM_GetBlock(srcFd, inRunStart[i], buf[i]) != BF_OK) {
+            freeSortBuffers(buf, pinned, K);
+            if (srcTmpIdx >= 0) {
+              BF_CloseFile(tmpFd[srcTmpIdx]);
+              remove(tmpName[srcTmpIdx]);
+            }
+            BF_CloseFile(tmpFd[dstImpldx]);
+            remove(tmpName[dstImpldx]);
+            FAIL("SortAscending: error reading run during merge");
+          }
+          pinned[i] = 1;
+          memcpy(&inCount[i], BF_Block_GetData(buf[i]), sizeof(int));
+        }
+
+        if (ISAM_AllocateBlock(tmpFd[dstImpldx], buf[W]) != BF_OK) {
+          freeSortBuffers(buf, pinned, K);
+          if (srcTmpIdx >= 0) {
+            BF_CloseFile(tmpFd[srcTmpIdx]);
+            remove(tmpName[srcTmpIdx]);
+          }
+          BF_CloseFile(tmpFd[dstImpldx]);
+          remove(tmpName[dstImpldx]);
+          FAIL("SortAscending: error allocating merge output block");
+        }
+        pinned[W] = 1;
+        char *outData = BF_Block_GetData(buf[W]);
+        memset(outData, 0, BF_BLOCK_SIZE);
+        int outCount = 0;
+
+        while (1) {
+          int best = -1;
+          char *bestEntry = NULL;
+
+          for (int i = 0; i < w; i++) {
+            if (inSlot[i] >= inCount[i]) continue;
+            char *cand = BF_Block_GetData(buf[i]) + ISAM_BLOCK_HEADER + inSlot[i] * info->entrySize;
+            if (best == -1 || ISAM_KeyCompare(info, cand, bestEntry) < 0) {
+              best = i;
+              bestEntry = cand;
+            }
+          }
+          if (best == -1) break;
+
+          if (outCount >= info->entriesPerBlock) {
+            memcpy(outData, &outCount, sizeof(int));
+            BF_Block_SetDirty(buf[W]);
+            BF_UnpinBlock(buf[W]);
+            pinned[W] = 0;
+
+            if (ISAM_AllocateBlock(tmpFd[dstImpldx], buf[W]) != BF_OK) {
+              freeSortBuffers(buf, pinned, K);
+              if ( srcTmpIdx >= 0) {
+                BF_CloseFile(tmpFd[dstImpldx]);
+                remove(tmpName[dstImpldx]);
+              }
+              BF_CloseFile(tmpFd[dstImpldx]);
+              remove(tmpName[dstImpldx]);
+              FAIL("SortAscending: error allocating merge output block");
+            }
+            pinned[W] = 1;
+            outData = BF_Block_GetData(buf[W]);
+            memset(outData, 0, BF_BLOCK_SIZE);
+            outCount = 0;
+          }
+          memcpy(outData + ISAM_BLOCK_HEADER + outCount * info->entrySize, bestEntry, info->entrySize);
+          outCount++;
+          inSlot[best]++;
+
+          if (inSlot[best] >= inCount[best]) {
+            BF_UnpinBlock(buf[best]);
+            pinned[best] = 0;
+            inBlockOff[best]++;
+            if (inBlockOff[best] < inRunBlocks[best]) {
+              if (ISAM_GetBlock(srcFd, inRunStart[best] + inBlockOff[best], buf[best]) != BF_OK) {
+                freeSortBuffers(buf, pinned, K);
+                if (srcTmpIdx >= 0) {
+                  BF_CloseFile(tmpFd[dstImpldx]);
+                  remove(tmpName[dstImpldx]);
+                }
+                FAIL("SortAscending: error advancing run block");
+              }
+              pinned[best] = 1;
+              memcpy(&inCount[best], BF_Block_GetData(buf[best]), sizeof(int));
+              inSlot[best] = 0;
+            } else {
+              inCount[best] = 0;
+            }
+          }
+        }
+        memcpy(outData, &outCount, sizeof(int));
+        BF_Block_SetDirty(buf[W]);
+        BF_UnpinBlock(buf[W]);
+        pinned[W] = 0;
+      }
+      if (srcTmpIdx >= 0) {
+        BF_CloseFile(tmpFd[srcTmpIdx]);
+        remove(tmpName[srcTmpIdx]);
+        tmpFd[srcTmpIdx] = -1;
+      }
+      srcFd = tmpFd[dstImpldx];
+      srcBase = 0;
+      srcTmpIdx = dstImpldx;
+      dstImpldx = 1 - dstImpldx;
+      runLen *= W;
+    }
+    
+    for (int i = 0; i < info->l1Count; i++) {
+      if (ISAM_GetBlock(srcFd, i, buf[0]) != BF_OK) {
+        freeSortBuffers(buf, pinned, K);
+        BF_CloseFile(srcFd);
+        remove(tmpName[srcTmpIdx]);
+        FAIL("SortAscending: error copying sorted L1 back");
+      }
+      pinned[0] = 1;
+      if (ISAM_GetBlock(IndexFileDesc, info->l1First + i, buf[1]) != BF_OK) {
+        freeSortBuffers(buf, pinned, K);
+        BF_CloseFile(srcFd);
+        remove(tmpName[srcTmpIdx]);
+        FAIL("SortAscending: error copying sorted L1 back");
+      }
+      pinned[1] = 1;
+
+      memcpy(BF_Block_GetData(buf[1]), BF_Block_GetData(buf[0]), BF_BLOCK_SIZE);
+      BF_Block_SetDirty(buf[1]);
+
+      BF_UnpinBlock(buf[0]);
+      pinned[0] = 0;
+
+      BF_UnpinBlock(buf[1]);
+      pinned[1] = 0;
+    }
+    BF_CloseFile(srcFd);
+    remove(tmpName[srcTmpIdx]);
+  }
+
+  info->l2First = info->l1First + info->l1Count;
+  info->l2Count = 0;
+
+  int l2Count = 0;
+  char *l2Data = NULL;
+
+  for (int i = 0; i < info->l1Count; i++) {
+    int l1BlockNum = info->l1First + i;
+    if (ISAM_GetBlock(IndexFileDesc, l1BlockNum, buf[0]) != BF_OK) {
+      freeSortBuffers(buf, pinned, K);
+      FAIL("SortAscending: error reading L1 to build L2");
+    }
+    pinned[0] = 1;
+
+    char *l1Data = BF_Block_GetData(buf[0]);
+    int count1;
+    memcpy(&count1, l1Data, sizeof(int));
+
+    if (count1 > 0 ) {
+      if (!pinned[1] || l2Count >= info->entriesPerBlock) {
+        if (pinned[1]) {
+          memcpy(l2Data, &l2Count, sizeof(int));
+          BF_Block_SetDirty(buf[1]);
+          BF_UnpinBlock(buf[1]);
+          pinned[1] = 0;
+        }
+        if (ISAM_AllocateBlock(IndexFileDesc, buf[1]) != BF_OK) {
+          freeSortBuffers(buf, pinned, K);
+          FAIL("SortAscending: error allocating L2 block");
+        }
+        pinned[1] = 1;
+        info->l2Count++;
+        l2Data = BF_Block_GetData(buf[1]);
+        memset(l2Data, 0, BF_BLOCK_SIZE);
+        l2Count = 0;
+      }
+      char *firstKey = l1Data + ISAM_BLOCK_HEADER;
+      char *l2Entry = l2Data + ISAM_BLOCK_HEADER + l2Count * info->entrySize;
+      memcpy(l2Entry, firstKey, info->attrLen);
+      memcpy(l2Entry + info->attrLen, &l1BlockNum, sizeof(int));
+      l2Count++;
+    }
+    BF_UnpinBlock(buf[0]);
+    pinned[0] = 0;
+  }
+  if (pinned[1]) {
+    memcpy(l2Data, &l2Count, sizeof(int));
+    BF_Block_SetDirty(buf[1]);
+    BF_UnpinBlock(buf[1]);
+    pinned[1] = 0;
+  }
+  freeSortBuffers(buf, pinned, K);
+
+  info->sorted = 1;
+  memset(&file->iter, 0, sizeof(ISAM_Iterator));
+  BF_Block_SetDirty(file->metaBlock);
+  return ISAM_OK;
 }
 
 ISAM_ErrorCode ISAM_GetNextEntry(int IndexFileDesc, void *value, int operation, int *retBlockID) {

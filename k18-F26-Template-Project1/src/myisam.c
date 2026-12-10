@@ -6,6 +6,7 @@
 #include "bf.h"
 #include "hp_file.h"
 #include "record.h"
+#include "block_records.h"
 #include "isam.h"
 
 /* Domains: 0=id, 1=firstname, 2=lastname, 3=postcode, 4=city */
