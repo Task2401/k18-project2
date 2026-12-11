@@ -336,50 +336,50 @@ ISAM_ErrorCode ISAM_SortAscending(int IndexFileDesc) {
   if (IndexFileDesc < 0 || IndexFileDesc >= BF_MAX_OPEN_FILES || !ISAM_openFiles[IndexFileDesc].used)
     FAIL("SortAscending: file is not open");
 
-    ISAM_OpenFile *file = &ISAM_openFiles[IndexFileDesc];
-    ISAM_info *info = file->info;
+  ISAM_OpenFile *file = &ISAM_openFiles[IndexFileDesc];
+  ISAM_info *info = file->info;
 
-    if (info->sorted) return ISAM_OK;
-    if (info->l1Count == 0) {
-      info->sorted = 1;
-      BF_Block_SetDirty(file->metaBlock);
-      return ISAM_OK;
+  if (info->sorted) return ISAM_OK;
+  if (info->l1Count == 0) {
+    info->sorted = 1;
+    BF_Block_SetDirty(file->metaBlock);
+    return ISAM_OK;
+  }
+
+  int K = ISAM_BUFFERS_FOR_SORTING;
+  if (K < 3) FAIL("SortAscending: ISAM_BUFFERS_FOR_SORTING must be >= 3");
+
+  BF_Block *buf[ISAM_BUFFERS_FOR_SORTING];
+  int pinned[ISAM_BUFFERS_FOR_SORTING];
+  for (int i = 0; i < K; i++) {
+    BF_Block_Init(&buf[i]);
+    pinned[i] = 0;
+  }
+
+  for (int bStart = 0; bStart < info->l1Count; bStart += K) {
+    int m = info->l1Count - bStart;
+    if (m > K) m = K;
+
+    int totalEntries = 0;
+    for (int i = 0; i < m; i++) {
+      if (ISAM_GetBlock(IndexFileDesc, info->l1First + bStart + i, buf[i]) != BF_OK) {
+        freeSortBuffers(buf, pinned, K);
+        FAIL("SortAscending: error reading L1 block");
+      }
+      pinned [i] = 1;
+      int count;
+      memcpy(&count, BF_Block_GetData(buf[i]), sizeof(int));
+      totalEntries += count;
     }
 
-    int K = ISAM_BUFFERS_FOR_SORTING;
-    if (K < 3) FAIL("SortAscending: ISAM_BUFFERS_FOR_SORTING must be >= 3");
+    sortHeapSortBlocks(buf, info, totalEntries);
 
-    BF_Block *buf[ISAM_BUFFERS_FOR_SORTING];
-    int pinned[ISAM_BUFFERS_FOR_SORTING];
-    for (int i = 0; i < K; i++) {
-      BF_Block_Init(&buf[i]);
+    for (int i = 0; i < m; i++) {
+      BF_Block_SetDirty(buf[i]);
+      BF_UnpinBlock(buf[i]);
       pinned[i] = 0;
     }
-
-    for (int bStart = 0; bStart < info->l1Count; bStart += K) {
-      int m = info->l1Count - bStart;
-      if (m > K) m = K;
-
-      int totalEntries = 0;
-      for (int i = 0; i < m; i++) {
-        if (ISAM_GetBlock(IndexFileDesc, info->l1First + bStart + i, buf[i]) != BF_OK) {
-          freeSortBuffers(buf, pinned, K);
-          FAIL("SortAscending: error reading L1 block");
-        }
-        pinned [i] = 1;
-        int count;
-        memcpy(&count, BF_Block_GetData(buf[i]), sizeof(int));
-        totalEntries += count;
-      }
-
-      sortHeapSortBlocks(buf, info, totalEntries);
-
-      for (int i = 0; i < m; i++) {
-        BF_Block_SetDirty(buf[i]);
-        BF_UnpinBlock(buf[i]);
-        pinned[i] = 0;
-      }
-    }
+  }
   
   int runLen = K;
   if (runLen < info->l1Count) {

@@ -26,6 +26,7 @@ static void *attr_ptr(Record *r, int d) {
 
 static void usage(const char *prog) {
   fprintf(stderr, "Δημιουργία: %s -i inputfile.txt -r relationname [-d 0..4]\n", prog);
+  fprintf(stderr, "Ευρετήριο:  %s -r relationname [-d 0..4]\n", prog);
   fprintf(stderr, "Αναζήτηση:  %s -r relationname -x indexfile [-o 1|2|3] -v value [-y]\n", prog);
 }
 
@@ -88,6 +89,148 @@ static int create_mode(const char *input, const char *rel, int dom) {
   return EXIT_SUCCESS;
 }
 
+static int matchRec(const Record *rec, int dom, int op, const char *valStr) {
+  int cmp;
+  
+  if (dom == 0) 
+    cmp = rec->id - atoi(valStr);
+  else if (dom == 3) 
+    cmp = rec->postcode - atoi(valStr);
+  else {
+    const char *field = (dom == 1) ? rec->firstname : (dom == 2 ? rec->lastname : rec->city);
+    cmp = strncmp(field, valStr, ATTR_LEN[dom]);
+  }
+  return (op == 1) ? (cmp == 0) : (op == 2) ? (cmp < 0) : (cmp > 0);
+}
+
+static void scanBlock(int heapFd, int blockID, int dom, int op, const char *valStr, int onlyCount, int *foundCount) {
+  BF_Block *block;
+  BF_Block_Init(&block);
+
+  if (ISAM_GetBlock(heapFd, blockID, block) != BF_OK) {
+    BF_Block_Destroy(&block);
+    return;
+  }
+
+  int count = 0;
+  memcpy(&count, BF_Block_GetData(block) + RECORDS_PER_BLOCK * sizeof(Record), sizeof(int));
+
+  for (int slot = 0; slot < count; slot++) {
+    Record rec;
+    blockGetRecord(block, slot, &rec);
+
+    if (matchRec(&rec, dom, op, valStr)) {
+      (*foundCount)++;
+      if (!onlyCount)
+        printRecord(rec);
+    }
+  }
+  BF_UnpinBlock(block);
+  BF_Block_Destroy(&block);
+}
+
+static int buildIndexMode(const char *relName, int dom) {
+  char dataFile[256], indexFile[320];
+  snprintf(dataFile, sizeof(dataFile), "DBs/%s.db", relName);
+  snprintf(indexFile, sizeof(indexFile), "%s-%s.isam", dataFile, ATTR_NAME[dom]);
+
+  int heapFd, indexFd, numBlocks = 0;
+  if (HP_OpenFile(dataFile, &heapFd) != HP_OK) 
+    return EXIT_FAILURE;
+
+  remove(indexFile);
+  if (ISAM_CreateIndex(dataFile, ATTR_NAME[dom], ATTR_LEN[dom]) != ISAM_OK ||
+      ISAM_OpenIndexFile(indexFile, &indexFd) != ISAM_OK) {
+    ISAM_PrintError("build_index");
+    HP_CloseFile(heapFd);
+    return EXIT_FAILURE;
+  }
+
+  BF_GetBlockCounter(heapFd, &numBlocks);
+  BF_Block *block;
+  BF_Block_Init(&block);
+
+  for (int blockID = 1; blockID < numBlocks; blockID++) {
+    if (ISAM_GetBlock(heapFd, blockID, block) != BF_OK)
+      break;
+    
+    int count = 0;
+    memcpy(&count, BF_Block_GetData(block) + RECORDS_PER_BLOCK * sizeof(Record), sizeof(int));
+
+    for (int slot = 0; slot < count; slot++) {
+      Record rec;
+      blockGetRecord(block, slot, &rec);
+      ISAM_InsertEntry(indexFd, attr_ptr(&rec, dom), &blockID);
+    }
+  BF_UnpinBlock(block);
+  }
+  BF_Block_Destroy(&block);
+
+  if (ISAM_SortAscending(indexFd) != ISAM_OK)
+    ISAM_PrintError("ISAM_SortAscending");
+  
+  ISAM_CloseIndexFile(indexFd);
+  HP_CloseFile(heapFd);
+  
+  return EXIT_SUCCESS;
+}
+
+static int searchMode(const char *relName, const char *indexName, int dom, int op, const char *valStr, int onlyCount) {
+  char dataFile[256];
+  snprintf(dataFile, sizeof(dataFile), "DBs/%s.db", relName);
+
+  int heapFd, numBlocks = 0, foundCount = 0;
+  
+  if (HP_OpenFile(dataFile, &heapFd) != HP_OK)
+    return EXIT_FAILURE;
+
+  BF_GetBlockCounter(heapFd, &numBlocks);
+
+  if (indexName != NULL) {
+    char indexPath[320];
+    snprintf(indexPath, sizeof(indexPath), access(indexName, F_OK) == 0 ? "%s" : "DBs/%s", indexName);  
+    for (int domIDx = 0; domIDx < 5; domIDx++) {
+      char suffix[64];
+      snprintf(suffix, sizeof(suffix), "-%s.isam", ATTR_NAME[domIDx]);
+      if (strlen(indexPath) >= strlen(suffix) &&
+           strcmp(indexPath + strlen(indexPath) - strlen(suffix), suffix) == 0) {
+        dom = domIDx;
+      }
+    }
+    int indexFd, intVal = atoi(valStr), blockID;
+
+    if (ISAM_OpenIndexFile(indexPath, &indexFd) != ISAM_OK) {
+      ISAM_PrintError("OpenIndexFile");
+      HP_CloseFile(heapFd);
+      return EXIT_FAILURE;
+    }
+
+    void *keyPtr = (dom == 0 || dom == 3) ? (void *)&intVal : (void *)valStr;
+
+    int visBytes = (numBlocks / 8) + 1;
+    unsigned char visited[visBytes];
+    memset(visited, 0, visBytes);
+
+    while (ISAM_GetNextEntry(indexFd, keyPtr, op, &blockID) == ISAM_OK) {
+      if (blockID >= 1 && blockID < numBlocks && !(visited[blockID >> 3] & (1 << (blockID & 7)))) {
+        visited[blockID >> 3] |= (1 << (blockID & 7));
+        scanBlock(heapFd, blockID, dom, op, valStr, onlyCount, &foundCount);
+      }
+    }
+    ISAM_CloseIndexFile(indexFd);
+  } else {
+    for (int blockID = 1; blockID < numBlocks; blockID++) {
+      scanBlock(heapFd, blockID, dom, op, valStr, onlyCount, &foundCount);
+    }
+  }
+
+  if (onlyCount)
+    printf("Total matching records: %d\n", foundCount);
+  HP_CloseFile(heapFd);
+  return EXIT_SUCCESS;
+}
+
+
 int main(int argc, char *argv[]) {
   const char *input = NULL, *rel = NULL, *indexName = NULL, *value = NULL;
   int dom = 0, op = ISAM_OP_EQUAL, onlyCount = 0, opt;
@@ -104,19 +247,24 @@ int main(int argc, char *argv[]) {
       default: usage(argv[0]); return EXIT_FAILURE;
     }
   }
-  (void)indexName; (void)value; (void)op; (void)onlyCount;
+ 
 
   if (dom < 0 || dom > 4) { fprintf(stderr, "Το -d πρέπει να είναι 0..4\n"); return EXIT_FAILURE; }
+  if (op < 1 || op > 3) { fprintf(stderr, "Το -o πρέπει να είναι 1, 2 ή 3\n"); return EXIT_FAILURE; }
   if (rel == NULL) { usage(argv[0]); return EXIT_FAILURE; }
 
   BF_Init(LRU);
   int rc;
-  if (input != NULL) {
+
+  if (input != NULL) 
     rc = create_mode(input, rel, dom);
-  } else {
-    fprintf(stderr, "Η αναζήτηση δεν έχει υλοποιηθεί ακόμα\n");
-    rc = EXIT_FAILURE;
-  }
+
+  else if (value != NULL)
+    rc = searchMode(rel, indexName, dom, op, value, onlyCount);
+
+  else
+    rc = buildIndexMode(rel, dom);
+  
   ISAM_Close();
   BF_Close();
   printf(">> Total I/Os: %ld\n", ISAM_ioCount);
